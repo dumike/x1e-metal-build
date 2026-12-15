@@ -128,7 +128,9 @@ jobs:
           f="$b/Contents/MacOS/NativeAdrenoMetalV2"
           codesign --verify --strict "$b"
           xcrun lipo -archs "$f" | grep -w arm64e
-          if otool -L "$f" | grep -Ei 'Vulkan|libLLVM|Turnip|/opt/homebrew|/Users/'; then exit 1; fi
+          otool -L "$f" | sed '1d' > "$RUNNER_TEMP/linked-libraries"
+          grep -q '/Metal.framework/' "$RUNNER_TEMP/linked-libraries"
+          if grep -Ei 'Vulkan|libLLVM|Turnip|/opt/homebrew|/Users/' "$RUNNER_TEMP/linked-libraries"; then exit 1; fi
           mkdir -p "$w/build-bundle/notices"
           n="$w/build-bundle/notices"
           cp board/{LICENSE,NOTICE} "$n/"
