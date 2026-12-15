@@ -12,8 +12,8 @@ jobs:
     timeout-minutes: 55
     env:
       BOARD: 3563c007c6de461a9c6899f8e0ffe091dbd8e971
-      NM: f884d7ea60213e366d6b3da4d3427ac151b41ad2
-      MESA: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      NATIVE_REV: f884d7ea60213e366d6b3da4d3427ac151b41ad2
+      MESA_REV: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
       WORK_DIR: x1e-native-metal
       FORCE: ''
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -60,7 +60,11 @@ jobs:
           cp board/tools/stage1-kc/native-video/x1e-vt-encoderd media/
           cp board/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h media/notices/
           for f in media/X1EAudio.driver media/x1e-vt-encoderd; do codesign --verify --strict "$f"; done
-          for f in media/X1EAudio.driver/Contents/MacOS/X1EAudio media/x1e-vt-encoderd; do lipo "$f" -verify_arch arm64 arm64e; done
+          for f in media/X1EAudio.driver/Contents/MacOS/X1EAudio media/x1e-vt-encoderd; do
+            archs="$(xcrun lipo -archs "$f")"
+            echo "$archs"
+            [[ " $archs " == *" arm64 "* && " $archs " == *" arm64e "* ]]
+          done
           tar -czf Media.tar.gz -C media X1EAudio.driver x1e-vt-encoderd notices
           shasum -a 256 Media.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -111,8 +115,8 @@ jobs:
             test "$(git -C "$1" rev-parse HEAD)" = "$3"
             git -C "$1" apply --whitespace=nowarn "$w/patches/$4"
           }
-          fetch_ref src https://github.com/UniXNU/NativeMetal.git "$NM" NativeMetal-x1e-v59.patch
-          fetch_ref mesa https://gitlab.freedesktop.org/mesa/mesa.git "$MESA" mesa-85fda3b-x1e-ir3.patch
+          fetch_ref src https://github.com/UniXNU/NativeMetal.git "$NATIVE_REV" NativeMetal-x1e-v59.patch
+          fetch_ref mesa https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_REV" mesa-85fda3b-x1e-ir3.patch
           shasum -a 256 patches/*.patch
           bash prepare-sources-on-mac.sh
       - name: Compile, sign and validate the arm64e bundle
@@ -123,7 +127,7 @@ jobs:
           b="$w/build-bundle/NativeAdrenoMetalV2.bundle"
           f="$b/Contents/MacOS/NativeAdrenoMetalV2"
           codesign --verify --strict "$b"
-          lipo "$f" -verify_arch arm64e
+          xcrun lipo -archs "$f" | grep -w arm64e
           if otool -L "$f" | grep -Ei 'Vulkan|libLLVM|Turnip|/opt/homebrew|/Users/'; then exit 1; fi
           mkdir -p "$w/build-bundle/notices"
           n="$w/build-bundle/notices"
@@ -131,8 +135,8 @@ jobs:
           cp "$w/src/Cargo.toml" "$n/NativeMetal.toml"
           cp -R "$w/mesa/licenses" "$n/mesa-licenses"
           test ! -f "$w/mesa/docs/license.rst" || cp "$w/mesa/docs/license.rst" "$n/mesa-license.rst"
-          printf 'sqlsec/Snapdragon-Hackintosh %s\nUniXNU/NativeMetal %s (MIT)\nMesa %s\n' "$BOARD" "$NM" "$MESA" > "$n/SOURCES"
-          (cd "$w" && git -C src grep -I -hi 'copyright (c)' -- cpp objc rust schema | cut -c1-240 | sort -u) > "$n/NativeMetal-copyright.txt" || true
+          printf 'sqlsec/Snapdragon-Hackintosh %s\nUniXNU/NativeMetal %s (MIT)\nMesa %s\n' "$BOARD" "$NATIVE_REV" "$MESA_REV" > "$n/SOURCES"
+          (cd "$w" && git -C src grep -I -h -i 'copyright (c)' -- cpp objc rust schema | cut -c1-240 | sort -u) > "$n/NativeMetal-copyright.txt" || true
           tar -czf Adreno-v59.tar.gz -C "$w/build-bundle" NativeAdrenoMetalV2.bundle notices
           shasum -a 256 "$f" Adreno-v59.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
