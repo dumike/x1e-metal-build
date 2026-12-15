@@ -1,0 +1,147 @@
+name: Snapdragon X build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      BOARD: 3563c007c6de461a9c6899f8e0ffe091dbd8e971
+      NM: f884d7ea60213e366d6b3da4d3427ac151b41ad2
+      MESA: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      WORK_DIR: x1e-native-metal
+      FORCE: ''
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      CARGO_BUILD_JOBS: '3'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - name: Fetch the published board sources
+        run: |
+          set -euo pipefail
+          test "$(arch)" = arm64
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version | grep '^27'
+          df -h .
+          git init -q board
+          git -C board fetch -q --depth=1 https://github.com/sqlsec/Snapdragon-Hackintosh.git "$BOARD"
+          git -C board checkout -q --detach FETCH_HEAD
+          test "$(git -C board rev-parse HEAD)" = "$BOARD"
+          cd board/tools/stage4-native-metal
+          echo '538cf86951b0dee0aa6e2bf29d98c695262fab2005eb8a30b859040401679fda  prepare-sources-on-mac.sh' | shasum -a 256 -c -
+          echo '905f6701a2aca510694e527342312d786a7ea0ee144540e2463712fc10832b97  build-bundle-on-mac.sh' | shasum -a 256 -c -
+      - name: Build the HAL and video helper using the board scripts
+        id: media
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p media/notices
+          cp board/{LICENSE,NOTICE} media/notices/
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/spdx/license-list-data/main/text/BSD-2-Clause-Patent.txt -o media/notices/BSD-2-Clause-Patent.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          base=Path("board/tools/stage1-kc")
+          for sub,script,start,end in [
+            ("native-audio","hal/build-hal-on-mac.sh","mkdir -p X1EAudio.driver/Contents/MacOS","codesign -dvvv"),
+            ("native-video","daemon/build-daemon-on-mac.sh","COMMON_FLAGS=","ls -lh x1e-vt-encoderd")
+          ]:
+              cwd=base/sub
+              s=(cwd/script).read_text()
+              body=s[s.index(start):s.index(end,s.index(start))].replace('\\$', '$').replace('\\"','"')
+              subprocess.run(["/bin/bash","-euo","pipefail","-c",body],check=True,cwd=cwd)
+          PY
+          cp -R board/tools/stage1-kc/native-audio/X1EAudio.driver media/
+          cp board/tools/stage1-kc/native-video/x1e-vt-encoderd media/
+          cp board/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h media/notices/
+          for f in media/X1EAudio.driver media/x1e-vt-encoderd; do codesign --verify --strict "$f"; done
+          for f in media/X1EAudio.driver/Contents/MacOS/X1EAudio media/x1e-vt-encoderd; do lipo "$f" -verify_arch arm64 arm64e; done
+          tar -czf Media.tar.gz -C media X1EAudio.driver x1e-vt-encoderd notices
+          shasum -a 256 Media.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.media.outcome == 'success'
+        with:
+          name: x1e-media
+          path: Media.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Prepare the compiler tools
+        run: |
+          set -euo pipefail
+          for formula in bison llvm@22; do
+            if ! brew list --versions "$formula" >/dev/null; then brew install "$formula"; fi
+          done
+          test -x /opt/homebrew/opt/llvm@22/bin/llvm-objcopy
+          /opt/homebrew/opt/llvm@22/bin/llvm-objcopy --version
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustc +nightly -Vv
+          w="$HOME/$WORK_DIR"
+          mkdir -p "$w/patches"
+          /opt/homebrew/bin/python3 -m venv "$w/venv"
+          "$w/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
+          "$w/venv/bin/pip" freeze
+          df -h .
+      - name: Prepare NativeMetal and Mesa at the pinned revisions
+        run: |
+          set -euo pipefail
+          t="$PWD/board/tools/stage4-native-metal"
+          w="$HOME/$WORK_DIR"
+          cp "$t"/patches/{NativeMetal-x1e-v59.patch,mesa-85fda3b-x1e-ir3.patch} "$w/patches/"
+          cp "$t"/{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp} "$w/"
+          # The upstream bookends use scp/ssh. The runner is the Mac, so execute both Mac bodies locally.
+          for s in prepare-sources-on-mac build-bundle-on-mac; do
+            awk '/^REMOTE_EOF$/ {exit} enabled {print} /<<.*REMOTE_EOF/ {enabled=1}' "$t/$s.sh" > "$w/$s.sh"
+            test -s "$w/$s.sh"
+            bash -n "$w/$s.sh"
+          done
+          cd "$w"
+          fetch_ref() {
+            git init -q "$1"
+            for attempt in 1 2 3; do
+              if git -C "$1" -c http.version=HTTP/1.1 fetch --quiet --depth=1 "$2" "$3"; then break; fi
+              sleep 3
+            done
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+            git -C "$1" apply --whitespace=nowarn "$w/patches/$4"
+          }
+          fetch_ref src https://github.com/UniXNU/NativeMetal.git "$NM" NativeMetal-x1e-v59.patch
+          fetch_ref mesa https://gitlab.freedesktop.org/mesa/mesa.git "$MESA" mesa-85fda3b-x1e-ir3.patch
+          shasum -a 256 patches/*.patch
+          bash prepare-sources-on-mac.sh
+      - name: Compile, sign and validate the arm64e bundle
+        run: |
+          set -euo pipefail
+          w="$HOME/$WORK_DIR"
+          bash "$w/build-bundle-on-mac.sh"
+          b="$w/build-bundle/NativeAdrenoMetalV2.bundle"
+          f="$b/Contents/MacOS/NativeAdrenoMetalV2"
+          codesign --verify --strict "$b"
+          lipo "$f" -verify_arch arm64e
+          if otool -L "$f" | grep -Ei 'Vulkan|libLLVM|Turnip|/opt/homebrew|/Users/'; then exit 1; fi
+          mkdir -p "$w/build-bundle/notices"
+          n="$w/build-bundle/notices"
+          cp board/{LICENSE,NOTICE} "$n/"
+          cp "$w/src/Cargo.toml" "$n/NativeMetal.toml"
+          cp -R "$w/mesa/licenses" "$n/mesa-licenses"
+          test ! -f "$w/mesa/docs/license.rst" || cp "$w/mesa/docs/license.rst" "$n/mesa-license.rst"
+          printf 'sqlsec/Snapdragon-Hackintosh %s\nUniXNU/NativeMetal %s (MIT)\nMesa %s\n' "$BOARD" "$NM" "$MESA" > "$n/SOURCES"
+          (cd "$w" && git -C src grep -I -hi 'copyright (c)' -- cpp objc rust schema | cut -c1-240 | sort -u) > "$n/NativeMetal-copyright.txt" || true
+          tar -czf Adreno-v59.tar.gz -C "$w/build-bundle" NativeAdrenoMetalV2.bundle notices
+          shasum -a 256 "$f" Adreno-v59.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: x1e-adreno-v59
+          path: Adreno-v59.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Verify all outputs
+        if: steps.media.outcome != 'success'
+        run: exit 1
