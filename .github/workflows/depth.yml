@@ -80,7 +80,7 @@ jobs:
           }
           fetch_ref src https://github.com/UniXNU/NativeMetal.git "$NATIVE_REV" NativeMetal-x1e-v59.patch
           cp "$GITHUB_WORKSPACE/patches/tiled-levels.patch" patches/
-          echo 'd12243205c44e03bb53ca9a153d4b8ed9e45c96e10e898021a79287e39116804  patches/tiled-levels.patch' | shasum -a 256 -c -
+          echo '13cb010a4c7d459065c22da912f1750ab1f7501d616d59c676caec4249dbdd73  patches/tiled-levels.patch' | shasum -a 256 -c -
           git -C src apply --whitespace=error "$w/patches/tiled-levels.patch"
           fetch_ref mesa https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_REV" mesa-85fda3b-x1e-ir3.patch
           shasum -a 256 patches/*.patch

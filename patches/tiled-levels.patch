@@ -208,3 +208,73 @@
              case AirArgKind::BaseInstance:
                  av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                  break;
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1786,8 +1786,53 @@
+         )
+     })
+ }
+ 
++// A D32S8 pyramid is a sequence of independently aligned, single-sample
++// tiled surfaces. Verify a complete chain prefix and the exact requested
++// plane. Do not infer the byte offset from width or packed texel counts.
++fn valid_d32s8_level(
++    parent: &NmResourceDescriptor,
++    fmt: u16, width: u32, height: u32, stride: u32, offset: u64, bytes: u64,
++) -> bool {
++    let ds = PixelFormat::Depth32FloatStencil8 as u16;
++    let d = PixelFormat::Depth32Float as u16;
++    let s = PixelFormat::Stencil8 as u16;
++    let (mut w, mut h) = (parent.width, parent.height);
++    let cap = parent.gpu_addr.size_bytes;
++    if parent.layout != ImageLayout::Tiled6_3 as u16 || parent.pixel_format != ds ||
++       (fmt != ds && fmt != d && fmt != s) || w == 0 || h == 0 ||
++       w > 16384 || h > 16384 || cap > u64::from(u32::MAX) ||
++       offset % 4096 != 0 || bytes == 0 || bytes % 4096 != 0 {
++        return false;
++    }
++    let mut base = 0u64;
++    let mut found = false;
++    for i in 0..15 {
++        let Some(t) = metal_plan::compute_tiled63_layout(w, h, ds, 1, 1) else { return false; };
++        let len = u64::from(t.layer_size);
++        if len == 0 || len % 4096 != 0 || base + len > cap ||
++           (i == 0 && t.pixel_pitch != parent.stride_bytes) { return false; }
++        if w == width && h == height {
++            let Some(p) = metal_plan::compute_tiled63_layout(w, h, fmt, 1, 1) else { return false; };
++            let size = u64::from(p.layer_size);
++            if fmt != ds {
++                let other = if fmt == s { d } else { s };
++                let Some(q) = metal_plan::compute_tiled63_layout(w, h, other, 1, 1) else { return false; };
++                if size + u64::from(q.layer_size) != len { return false; }
++            }
++            let expected = if fmt == s { base + len - size } else { base };
++            found = offset == expected && bytes == size && stride == p.pixel_pitch;
++        }
++        base += len;
++        if base == cap { return found && i > 0; }
++        if w == 1 && h == 1 { break; }
++        w = (w / 2).max(1);
++        h = (h / 2).max(1);
++    }
++    false
++}
++
+ fn resource_create_view_impl(
+     dev: *mut NmV2Device,
+     parent_id: u64,
+     parent_gen: u32,
+@@ -1881,10 +1926,12 @@
+                 parent_samples,
+                 1,
+             )
+             .is_some_and(|p| p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size));
++        let exact_depth_level = parent_samples == 1 && (width != parent_desc.width || height != parent_desc.height)
++            && valid_d32s8_level(&parent_desc, pixel_format, width, height, stride_bytes, byte_offset, view_size_bytes);
+         if view_layout != parent_desc.layout
+-            || (!d32fs8_plane_ok
++            || (!d32fs8_plane_ok && !exact_depth_level
+                 && ((!full_surface_ok && !tiled63_slice_ok)
+                     || width != parent_desc.width
+                     || height != parent_desc.height
+                     || stride_bytes != parent_desc.stride_bytes
