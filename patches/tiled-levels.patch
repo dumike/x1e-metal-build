@@ -71,7 +71,17 @@
  @public
      __weak id<MTLDevice> _device;
      NMV2BackendBox *_backendBox;
-@@ -13075,8 +13137,18 @@
+@@ -8739,8 +8801,9 @@
+ // the same values for the binding kinds reported here.
+ #pragma clang diagnostic ignored "-Wmismatched-return-types"
+ @interface NMV2Argument : MTLArgument <MTLBinding, MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> {
+ @public
++    id<MTLFunction> _bindingFunction;
+     NSString *_name;
+     MTLArgumentType _type;
+     MTLBindingAccess _access;
+     NSUInteger _index;
+@@ -13075,8 +13138,18 @@
          if (levelRange.location != 0 || levelRange.length != parentMips ||
              sliceRange.location != 0 || sliceRange.length != parentSlices) {
              return nil;
@@ -90,7 +100,7 @@
          // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
          const BOOL fullSurface =
              (levelRange.location == 0 && levelRange.length == parentMips &&
-@@ -13211,8 +13283,10 @@
+@@ -13211,8 +13284,10 @@
          if (absBaseLevel < _mipLayout.mip_levels && viewD > 0 && _mipLayout.level_size[absBaseLevel] > 0) {
              viewLayerSize = (uint32_t)(_mipLayout.level_size[absBaseLevel] / (uint64_t)viewD);
          }
@@ -101,7 +111,29 @@
      view->_hwDescWidth = hwW;
      view->_hwDescHeight = hwH;
      view->_hwDescStride = hwStride;
-@@ -22119,9 +22193,10 @@
+@@ -16566,8 +16641,21 @@
+             return @[];
+         }
+         built = NMV2ReflectionObjectBuilder(inspected).arguments();
+         nm_air_free_inspected_reflection(&inspected);
++        // A binding can outlive its function. Keep only the AIR inspection inputs:
++        // retaining self here would create a cycle through the reflection cache.
++        NMV2Function *source = [[NMV2Function alloc] init];
++        source->_device = _device;
++        source->_name = fnName;
++        source->_metallibData = mlData;
++        source->_constantValuesSnapshot = fcSnap;
++        source->_functionConstantsDictionary = _functionConstantsDictionary;
++        source->_declaredFunctionConstantIndices = _declaredFunctionConstantIndices;
++        source->_functionType = _functionType;
++        for (NMV2Argument *arg in built) {
++            if (arg->_type == MTLArgumentTypeBuffer) arg->_bindingFunction = source;
++        }
+     }
+ #else
+     (void)mlData;
+     (void)fnName;
+@@ -22119,9 +22207,10 @@
          NMV2Texture *dtex = (NMV2Texture *)depthAtt.texture;
          depthRawTex = depthAtt.texture;
          depthRawLevel = depthAtt.level;
@@ -113,7 +145,7 @@
                                                            textureType:MTLTextureType2D
                                                                 levels:NSMakeRange(depthAtt.level, 1)
                                                                 slices:NSMakeRange(depthAtt.slice, 1)];
-@@ -22311,9 +22386,10 @@
+@@ -22311,9 +22400,10 @@
              }
              return nil;
          }
@@ -125,7 +157,7 @@
                                                            textureType:MTLTextureType2D
                                                                 levels:NSMakeRange(stencilAtt.level, 1)
                                                                 slices:NSMakeRange(stencilAtt.slice, 1)];
-@@ -31347,10 +31423,15 @@
+@@ -31347,10 +31437,15 @@
          }
      }
  
@@ -143,7 +175,7 @@
              return nil;
          }
          NmA740Tiled63Layout tiled{};
-@@ -31361,9 +31442,10 @@
+@@ -31361,9 +31456,10 @@
              return nil;
          }
          NmV2ResourceInfo info{};
@@ -155,7 +187,7 @@
          BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
                                                   allocBytes:tiled.total_bo_bytes
                                                       layout:NM_LAYOUT_TILED_6_3
-@@ -31435,8 +31517,12 @@
+@@ -31435,8 +31531,12 @@
          tex->_layerSizeBytes = tiled.layer_size;
          tex->_bufferOffset = 0;
          tex->_nmPixelFormat = fmt;
@@ -168,6 +200,24 @@
          if (poolEligible && poolEpoch != 0ULL) {
              tex->_ownedPoolEpoch = poolEpoch;
              tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+@@ -36177,8 +36277,17 @@
+ 
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+     return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
+ }
++// Public binding-based API. Route the reflected index through the same
++// AIR layout inspector as MTLFunction, including nested argument buffers.
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {
++    if (![(id)binding isKindOfClass:[NMV2Argument class]]) return nil;
++    NMV2Argument *arg = (NMV2Argument *)binding;
++    id<MTLFunction> source = arg->_bindingFunction;
++    if (!source || source.device != (id<MTLDevice>)self || arg->_type != MTLArgumentTypeBuffer) return nil;
++    return [source newArgumentEncoderWithBufferIndex:arg->_index];
++}
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
+ // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
 --- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 +++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 @@ -229,8 +229,9 @@
@@ -208,6 +258,21 @@
              case AirArgKind::BaseInstance:
                  av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                  break;
+@@ -7229,9 +7233,13 @@
+                             return true;
+                         }
+                     }
+                 }
+-                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
++                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
++                    "Cmp missing SSA operand op=" + std::to_string(inst.opcode) +
++                    " lhs=" + ptr_kind_name(lv.ptr.kind) + "/" + std::to_string(lv.type_id) +
++                    "/" + std::to_string(lv.ssa != nullptr) + " rhs=" + ptr_kind_name(rv.ptr.kind) +
++                    "/" + std::to_string(rv.type_id) + "/" + std::to_string(rv.ssa != nullptr));
+                 nir_def *a = lv.ssa, *c = rv.ssa;
+                 if (bf16_lowering_enabled() && inst.opcode <= 15u &&
+                     (is_bf16_type(lv.type_id) || is_bf16_type(rv.type_id))) {
+                     a = bf16_to_f32(a);
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -1786,8 +1786,53 @@
