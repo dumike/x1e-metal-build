@@ -83,7 +83,7 @@ jobs:
           echo '2e608e36f07cb514e900a4b0764c2e7ac7ba487110ddd8f2762b97d26f664185  patches/tiled-levels.patch' | shasum -a 256 -c -
           git -C src apply --whitespace=error "$w/patches/tiled-levels.patch"
           cp "$GITHUB_WORKSPACE/patches/xr10.patch" patches/
-          echo 'e5b2b366a30c50b403f76096b1b08cc9c0c6dc4ba6467f94807dee5d823ada8b  patches/xr10.patch' | shasum -a 256 -c -
+          echo '1905dcee37fea717fc06ca78eea7f772dd37d296e39d8e573973f4156032b0c3  patches/xr10.patch' | shasum -a 256 -c -
           git -C src apply --whitespace=error "$w/patches/xr10.patch"
           sed -n '/^\/\/ XR10 transfer functions\./,/^} \/\/ namespace x1exr/p' src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > xr.hpp
           xcrun clang++ -std=c++17 -O2 -UNDEBUG -I"$w" "$GITHUB_WORKSPACE/tests/xr10.cpp" -o check-xr10

@@ -385,11 +385,33 @@
  - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
  - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
  - (BOOL)supportsDepthClipMode { return YES; }
-@@ -31278,8 +31461,18 @@
+@@ -30821,15 +31004,20 @@
+     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
+ }
+ 
+ - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
++    if (x1exr::valid(format) && x1exr::enabled()) return 256u;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
+     return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, 1);
+ }
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
+     return [self minimumLinearTextureAlignmentForPixelFormat:format];
+ }
+ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
++    if (desc && x1exr::valid(desc.pixelFormat) && x1exr::enabled()) {
++        if (desc.width > 16384 || !desc.width || desc.sampleCount != 1u) return 0;
++        return (desc.width * x1exr::step((unsigned)desc.pixelFormat)+255u) & ~(NSUInteger)255u;
++    }
+     if (!desc) return 256;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount);
+     return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
+@@ -31277,8 +31465,18 @@
+     NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
          nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
          return nil;
-     }
++    }
 +    if (x1exr::valid(desc.pixelFormat) && x1exr::enabled()) {
 +        if (desc.textureType != MTLTextureType2D || desc.arrayLength != 1 || desc.depth != 1 ||
 +            desc.sampleCount != 1 || desc.mipmapLevelCount != 1 || desc.width > 16384 || desc.height > 16384)
@@ -399,12 +421,60 @@
 +        NMV2Texture *xr = (NMV2Texture *)[self newTextureWithDescriptor:storage];
 +        if (xr) xr->_xrFormat = (unsigned)desc.pixelFormat;
 +        return xr;
-+    }
+     }
      const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
      if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
          nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+@@ -31779,9 +31977,11 @@
+         desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) {
          return nil;
-@@ -31941,9 +32134,18 @@
+     }
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    const uint32_t bpp = (fmt != NM_FMT_NONE) ? nm_v2_bytes_per_pixel(fmt) : 0u;
++    const uint32_t bpp = (x1exr::valid(desc.pixelFormat) && x1exr::enabled()) ?
++                         x1exr::step((unsigned)desc.pixelFormat) :
++                         (fmt != NM_FMT_NONE) ? nm_v2_bytes_per_pixel(fmt) : 0u;
+     const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+     const uint64_t rows = nm_v2_linear_alloc_height(desc, 1);
+     if (bpp == 0u || bpr == 0 || rows == 0 || bpr < (NSUInteger)bpp * desc.width ||
+         rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
+@@ -31848,8 +32048,35 @@
+     void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
+     size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
+     size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;
+     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
++    // X1E has no AGX tiler. Follow the board's existing &BGA convention
++    // only for a matching one-plane compressed layout with validated extents.
++    bool xrBoardTile = false;
++    if (x1exr::enabled() && (rawMtlFmt == 115u || x1exr::valid(rawMtlFmt))) {
++        const size_t bytes = rawMtlFmt == 115u ? 8u : x1exr::step((unsigned)rawMtlFmt);
++        const size_t sw = IOSurfaceGetWidth(iosurface);
++        const size_t sh = IOSurfaceGetHeight(iosurface);
++        const size_t pixelBytes = IOSurfaceGetBytesPerElement(iosurface);
++        if (std::getenv("X1E_XR10_GEOMETRY")) {
++            fprintf(stderr, "[XR] fmt=%llu fourcc=%08x n=%zu p=%zu bytes=%zu pitch=%zu h=%zu w=%zu sh=%zu size=%zu\n",
++                    (unsigned long long)rawMtlFmt, (unsigned)surfFourCC, planeCount, (size_t)plane, pixelBytes,
++                    bpr, planeHeight, sw, sh, allocSize);
++        }
++        if ((surfFourCC >> 24) == 0x26u && planeCount == 1u && plane == 0 &&
++            pixelBytes == 1u && sw == desc.width && sh == desc.height &&
++            sw && sw <= 16384 && sh && sh <= 16384 && planeHeight == sh &&
++            bpr && (bpr % 16u)==0 && planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase) {
++            const size_t linear = bpr/16u;
++            const size_t start = (uintptr_t)planeBase - (uintptr_t)surfBase;
++            if (start < allocSize && linear >= sw*bytes &&
++                linear <= ((sw + 31u) & ~(size_t)31u)*bytes + 64u &&
++                sh <= (allocSize - start)/linear) {
++                bpr=linear;
++                xrBoardTile=true;
++            }
++        }
++    }
+     // 'b3a8' (RGB10A8_2P_XR10) reports bpr==0 per plane on macOS 27; compute linear 64B-aligned plane layout.
+     if (bpr == 0 && surfBase && surfFourCC == 0x62336138u /* 'b3a8' */ && planeCount == 2 && plane < 2) {
+         const size_t sw = IOSurfaceGetWidth(iosurface);
+         const size_t sh = IOSurfaceGetHeight(iosurface);
+@@ -31941,9 +32168,18 @@
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
          return nil;
      }
@@ -413,7 +483,7 @@
 +    const unsigned xrFormat = (x1exr::valid(rawMtlFmt) && x1exr::enabled()) ? (unsigned)rawMtlFmt : 0u;
 +    if (xrFormat && (plane != 0 || planeCount > 1 || planeHeight != desc.height ||
 +        desc.width != IOSurfaceGetWidth(iosurface) || desc.height != IOSurfaceGetHeight(iosurface) ||
-+        IOSurfaceGetBytesPerElement(iosurface) != x1exr::step(xrFormat) ||
++        (!xrBoardTile && IOSurfaceGetBytesPerElement(iosurface) != x1exr::step(xrFormat)) ||
 +        surfFourCC == 0x52476841u || surfFourCC == 0x42475241u)) {
 +        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr_geometry_or_layout", desc, 0, 0);
 +        return nil;
@@ -424,7 +494,7 @@
      const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
      const NMV2PhysRange p0PhysRange =
          nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)planeAddr, planeRelToSurf, planeBytes);
-@@ -31981,9 +32183,9 @@
+@@ -31981,9 +32217,9 @@
          plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
          p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
      }
@@ -435,7 +505,7 @@
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
      // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
-@@ -32004,9 +32206,9 @@
+@@ -32004,9 +32240,9 @@
      size_t p0LastRowBytes = bpr;
      {
          const uint32_t p0Bpp = bindBiPlanarYCbCr
@@ -446,7 +516,7 @@
                                                   p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
              if (p0NeedsShadow || p1NeedsShadow) {
                  st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
-@@ -32354,8 +32556,9 @@
+@@ -32354,8 +32590,9 @@
                                                   slice:0
                                                 origBpr:bpr
                                             planeHeight:planeHeight
@@ -456,7 +526,7 @@
          if (!p0ShadowRoot) {
              cleanupPartial();
              nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p0_root_err", desc, fmt, srRc, st->_dev);
-@@ -32406,8 +32609,9 @@
+@@ -32406,8 +32643,9 @@
                                                       slice:0
                                                     origBpr:plane1Bpr
                                                 planeHeight:plane1Height
@@ -466,7 +536,7 @@
              if (!p1ShadowRoot) {
                  cleanupPartial();
                  nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p1_root_err", desc, fmt, sr1Rc, st->_dev);
-@@ -32457,8 +32661,12 @@
+@@ -32457,8 +32695,12 @@
      tex->_iosurfacePlane = plane;
      tex->_bytesPerRow = activeGpuBpr;
      tex->_plane1BytesPerRow = activePlane1GpuBpr;
@@ -479,7 +549,7 @@
      tex->_nmPixelFormat = fmt;
      tex->_gpuReadOnly = activeGpuRo;
      nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-@@ -32603,8 +32811,9 @@
+@@ -32603,8 +32845,9 @@
                                                              slice:slice
                                                            origBpr:bpr
                                                        planeHeight:planeHeight
@@ -489,7 +559,7 @@
      if (!sr) return nil;
      NmV2ResourceInfo activeInfo{};
      if (nm_v2_resource_create_view(st->_dev, sr->_res.token_id, sr->_res.token_generation,
-@@ -35400,9 +35609,11 @@
+@@ -35400,9 +35643,11 @@
      uint32_t mrtCount = 0u;
      for (NSUInteger i = 0; i < 8; ++i) {
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
