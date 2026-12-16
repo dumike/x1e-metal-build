@@ -245,20 +245,42 @@
              arg.kind = AirArgKind::Position;
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
-@@ -1830,8 +1830,12 @@
-                 av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
+@@ -1831,8 +1831,12 @@
                  break;
              case AirArgKind::BaseVertex:
                  av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);
-+                break;
+                 break;
 +            case AirArgKind::AmplificationId:
 +                // The device only exposes one view, whose zero-based index is always zero.
 +                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
-                 break;
++                break;
              case AirArgKind::BaseInstance:
                  av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                  break;
-@@ -7229,9 +7233,13 @@
+             case AirArgKind::Position:
+@@ -7104,8 +7108,21 @@
+                             case PtrKind::ConstantBuffer:
+                             case PtrKind::ArgumentBuffer: {
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
++                                }
++                                // The vertex stage has no compute VA table. An unbound
++                                // direct SSBO has a zeroed descriptor. Real A740 buffer
++                                // descriptors require positive storage. Query its size
++                                // through RESINFO rather than reading from a null buffer.
++                                if (entry_.stage == AirStage::Vertex && opts_.bindless &&
++                                    p.kind == PtrKind::DeviceBuffer && p.metal_index < 31u &&
++                                    p.desc_slot == p.metal_index) {
++                                    nir_def *handle = make_bindless_handle(stage_desc_set(), p.desc_slot);
++                                    struct _nir_get_ssbo_size_indices idx{};
++                                    nir_def *bytes = _nir_build_get_ssbo_size(&b_, 32, handle, idx);
++                                    nir_def *empty = nir_ieq_imm(&b_, bytes, 0);
++                                    return p.byte_offset ? nir_iand(&b_, empty, nir_ieq_imm(&b_, p.byte_offset, 0)) : empty;
+                                 }
+                                 return nullptr;
+                             }
+                             case PtrKind::LocalAlloca:
+@@ -7229,9 +7246,13 @@
                              return true;
                          }
                      }
