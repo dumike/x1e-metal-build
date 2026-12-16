@@ -1,4 +1,4 @@
-name: NativeMetal v59 XR10 opt-in integration
+name: NativeMetal v59 XR10 controlled validation
 on:
   workflow_dispatch:
   push:
@@ -83,7 +83,7 @@ jobs:
           echo '2e608e36f07cb514e900a4b0764c2e7ac7ba487110ddd8f2762b97d26f664185  patches/tiled-levels.patch' | shasum -a 256 -c -
           git -C src apply --whitespace=error "$w/patches/tiled-levels.patch"
           cp "$GITHUB_WORKSPACE/patches/xr10.patch" patches/
-          echo '1905dcee37fea717fc06ca78eea7f772dd37d296e39d8e573973f4156032b0c3  patches/xr10.patch' | shasum -a 256 -c -
+          echo 'e7742314bd3a879059417b11dfceded47457a14cf09a063158de9c8ea4204d79  patches/xr10.patch' | shasum -a 256 -c -
           git -C src apply --whitespace=error "$w/patches/xr10.patch"
           sed -n '/^\/\/ XR10 transfer functions\./,/^} \/\/ namespace x1exr/p' src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > xr.hpp
           xcrun clang++ -std=c++17 -O2 -UNDEBUG -I"$w" "$GITHUB_WORKSPACE/tests/xr10.cpp" -o check-xr10

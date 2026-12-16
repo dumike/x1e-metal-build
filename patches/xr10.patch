@@ -17,7 +17,7 @@
 +static inline bool enabled() {
 +    static const bool yes=[]{
 +        auto s=std::getenv("X1E_XR10_TRIAL");
-+        return s && !std::strcmp(s,"1");
++        return !s || !std::strcmp(s,"1");
 +    }();
 +    return yes;
 +}
@@ -241,7 +241,7 @@
                                       region.size.width, region.size.height, lw, lh, bi) ||
          region.origin.z > ld || region.size.depth > ld - region.origin.z) {
          return;
-@@ -12861,14 +12979,36 @@
+@@ -12861,14 +12979,40 @@
      }
  }
  - (void)replaceRegion:(MTLRegion)region
@@ -250,6 +250,10 @@
 +            withBytes:(const void *)pixelBytes
 +          bytesPerRow:(NSUInteger)bytesPerRow
 +        bytesPerImage:(NSUInteger)bytesPerImage {
++    if (_xrFormat && _iosurfaceShadowRoot &&
++        (!pixelBytes || level || slice || region.origin.z || region.size.depth != 1 ||
++         !x1exr::region(_xrFormat,_desc.width,_desc.height,region.origin.x,region.origin.y,
++                        region.size.width,region.size.height,bytesPerRow,bytesPerImage))) return;
 +    if (!_xrFormat || _iosurfaceShadowRoot) {
 +        [self x1eStorageReplaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
 +        return;
@@ -279,7 +283,7 @@
     bytesPerImage:(NSUInteger)bytesPerImage
        fromRegion:(MTLRegion)region
       mipmapLevel:(NSUInteger)level
-@@ -12891,8 +13031,9 @@
+@@ -12891,8 +13035,9 @@
          : 1;
      const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
      NMV2FormatBlockInfo bi{};
@@ -289,7 +293,7 @@
                                       region.size.width, region.size.height, lw, lh, bi) ||
          region.origin.z > ld || region.size.depth > ld - region.origin.z) {
          return;
-@@ -13013,8 +13154,30 @@
+@@ -13013,8 +13158,34 @@
      }
  }
  - (void)getBytes:(void *)pixelBytes
@@ -298,6 +302,10 @@
 +      fromRegion:(MTLRegion)region
 +     mipmapLevel:(NSUInteger)level
 +           slice:(NSUInteger)slice {
++    if (_xrFormat && _iosurfaceShadowRoot &&
++        (!pixelBytes || level || slice || region.origin.z || region.size.depth != 1 ||
++         !x1exr::region(_xrFormat,_desc.width,_desc.height,region.origin.x,region.origin.y,
++                        region.size.width,region.size.height,bytesPerRow,bytesPerImage))) return;
 +    if (!_xrFormat || _iosurfaceShadowRoot) {
 +        [self x1eStorageGetBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region mipmapLevel:level slice:slice];
 +        return;
@@ -320,7 +328,7 @@
       mipmapLevel:(NSUInteger)level {
      [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0
          fromRegion:region mipmapLevel:level slice:0];
-@@ -13024,8 +13187,12 @@
+@@ -13024,8 +13195,12 @@
                                           levels:(NSRange)levelRange
                                           slices:(NSRange)sliceRange
                                          swizzle:(MTLTextureSwizzleChannels)swizzle {
@@ -333,7 +341,7 @@
          nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
          nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
          return nil;
-@@ -13295,8 +13462,9 @@
+@@ -13295,8 +13470,9 @@
      view->_minLodClamp = minLod;
      view->_mipLayout = _mipLayout;
      view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
@@ -343,7 +351,7 @@
      view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
      view->_gpuReadOnly = _gpuReadOnly;
      view->_isImmutableGpuRo = _isImmutableGpuRo;
-@@ -24258,8 +24426,14 @@
+@@ -24258,8 +24434,14 @@
          return;
      }
      NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
@@ -358,7 +366,7 @@
      if (d->_isImmutableGpuRo) {
          NMV2_LOCK(_cmdBuf) {
              _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-@@ -24747,8 +24921,14 @@
+@@ -24747,8 +24929,14 @@
          }
          return;
      }
@@ -373,19 +381,19 @@
      if (d->_isGpuRo) {
          NMV2_LOCK(_cmdBuf) {
              _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
-@@ -30547,8 +30727,11 @@
+@@ -30547,8 +30735,11 @@
  - (BOOL)supports2DLinearTexArraySPI { return YES; }
  - (BOOL)supportsTextureSwizzle { return YES; }
  - (BOOL)supportsSRGBwrites { return YES; }
  - (BOOL)supportsBGR10A2 { return YES; }
-+// Trial capability lives only in the opt-in validation process.
++// XR10 trial. Set X1E_XR10_TRIAL=0 before Metal initialization for the control path.
 +- (BOOL)supportsExtendedXR10Formats { return x1exr::enabled() ? YES : NO; }
 +- (BOOL)supportsPublicXR10Formats { return x1exr::enabled() ? YES : NO; }
  - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
  - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
  - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
  - (BOOL)supportsDepthClipMode { return YES; }
-@@ -30821,15 +31004,20 @@
+@@ -30821,15 +31012,20 @@
      return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
  }
  
@@ -406,7 +414,7 @@
      const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
      const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount);
      return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
-@@ -31277,8 +31465,18 @@
+@@ -31277,8 +31473,18 @@
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
          nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
@@ -425,7 +433,7 @@
      const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
      if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
          nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
-@@ -31779,9 +31977,11 @@
+@@ -31779,9 +31985,11 @@
          desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) {
          return nil;
      }
@@ -438,7 +446,7 @@
      const uint64_t rows = nm_v2_linear_alloc_height(desc, 1);
      if (bpp == 0u || bpr == 0 || rows == 0 || bpr < (NSUInteger)bpp * desc.width ||
          rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
-@@ -31848,8 +32048,35 @@
+@@ -31848,8 +32056,38 @@
      void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
      size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
      size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;
@@ -456,7 +464,10 @@
 +                    (unsigned long long)rawMtlFmt, (unsigned)surfFourCC, planeCount, (size_t)plane, pixelBytes,
 +                    bpr, planeHeight, sw, sh, allocSize);
 +        }
-+        if ((surfFourCC >> 24) == 0x26u && planeCount == 1u && plane == 0 &&
++        // Limit compressed layouts to the three tags measured with CAMetalLayer.
++        const OSType expected = rawMtlFmt == 115u ? 0x26526841u /* &RhA */ :
++            (bytes == 8u ? 0x26773461u /* &w4a */ : 0x26773372u /* &w3r */);
++        if (surfFourCC == expected && planeCount == 1u && plane == 0 &&
 +            pixelBytes == 1u && sw == desc.width && sh == desc.height &&
 +            sw && sw <= 16384 && sh && sh <= 16384 && planeHeight == sh &&
 +            bpr && (bpr % 16u)==0 && planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase) {
@@ -474,7 +485,7 @@
      if (bpr == 0 && surfBase && surfFourCC == 0x62336138u /* 'b3a8' */ && planeCount == 2 && plane < 2) {
          const size_t sw = IOSurfaceGetWidth(iosurface);
          const size_t sh = IOSurfaceGetHeight(iosurface);
-@@ -31941,9 +32168,18 @@
+@@ -31941,9 +32179,19 @@
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
          return nil;
      }
@@ -483,7 +494,8 @@
 +    const unsigned xrFormat = (x1exr::valid(rawMtlFmt) && x1exr::enabled()) ? (unsigned)rawMtlFmt : 0u;
 +    if (xrFormat && (plane != 0 || planeCount > 1 || planeHeight != desc.height ||
 +        desc.width != IOSurfaceGetWidth(iosurface) || desc.height != IOSurfaceGetHeight(iosurface) ||
-+        (!xrBoardTile && IOSurfaceGetBytesPerElement(iosurface) != x1exr::step(xrFormat)) ||
++        (!xrBoardTile && ((surfFourCC >> 24) == 0x26u ||
++            IOSurfaceGetBytesPerElement(iosurface) != x1exr::step(xrFormat))) ||
 +        surfFourCC == 0x52476841u || surfFourCC == 0x42475241u)) {
 +        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr_geometry_or_layout", desc, 0, 0);
 +        return nil;
@@ -494,7 +506,7 @@
      const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
      const NMV2PhysRange p0PhysRange =
          nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)planeAddr, planeRelToSurf, planeBytes);
-@@ -31981,9 +32217,9 @@
+@@ -31981,9 +32229,9 @@
          plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
          p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
      }
@@ -505,7 +517,7 @@
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
      // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
-@@ -32004,9 +32240,9 @@
+@@ -32004,9 +32252,9 @@
      size_t p0LastRowBytes = bpr;
      {
          const uint32_t p0Bpp = bindBiPlanarYCbCr
@@ -516,7 +528,7 @@
                                                   p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
              if (p0NeedsShadow || p1NeedsShadow) {
                  st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
-@@ -32354,8 +32590,9 @@
+@@ -32354,8 +32602,9 @@
                                                   slice:0
                                                 origBpr:bpr
                                             planeHeight:planeHeight
@@ -526,7 +538,7 @@
          if (!p0ShadowRoot) {
              cleanupPartial();
              nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p0_root_err", desc, fmt, srRc, st->_dev);
-@@ -32406,8 +32643,9 @@
+@@ -32406,8 +32655,9 @@
                                                       slice:0
                                                     origBpr:plane1Bpr
                                                 planeHeight:plane1Height
@@ -536,7 +548,7 @@
              if (!p1ShadowRoot) {
                  cleanupPartial();
                  nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p1_root_err", desc, fmt, sr1Rc, st->_dev);
-@@ -32457,8 +32695,12 @@
+@@ -32457,8 +32707,12 @@
      tex->_iosurfacePlane = plane;
      tex->_bytesPerRow = activeGpuBpr;
      tex->_plane1BytesPerRow = activePlane1GpuBpr;
@@ -549,7 +561,7 @@
      tex->_nmPixelFormat = fmt;
      tex->_gpuReadOnly = activeGpuRo;
      nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-@@ -32603,8 +32845,9 @@
+@@ -32603,8 +32857,9 @@
                                                              slice:slice
                                                            origBpr:bpr
                                                        planeHeight:planeHeight
@@ -559,7 +571,7 @@
      if (!sr) return nil;
      NmV2ResourceInfo activeInfo{};
      if (nm_v2_resource_create_view(st->_dev, sr->_res.token_id, sr->_res.token_generation,
-@@ -35400,9 +35643,11 @@
+@@ -35400,9 +35655,11 @@
      uint32_t mrtCount = 0u;
      for (NSUInteger i = 0; i < 8; ++i) {
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
