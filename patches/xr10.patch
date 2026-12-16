@@ -1,0 +1,504 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2218,8 +2218,99 @@
+ };
+ 
+ static char kNMV2PresentQueueKey = 0;
+ 
++// SPDX-License-Identifier: MIT
++// XR10 transfer functions. Signed, extended sRGB. No conversion of primaries.
++// The public staging bytes and the internal RGBA16Float pixels have different
++// encodings even for BGRA XR. The alpha channel is linear and clamped.
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <cstdlib>
++namespace x1exr {
++static inline bool enabled() {
++    static const bool yes=[]{
++        auto s=std::getenv("X1E_XR10_TRIAL");
++        return s && !std::strcmp(s,"1");
++    }();
++    return yes;
++}
++static inline bool valid(unsigned long f) {return f>=552 && f<=555;}
++static inline unsigned step(unsigned f) {return f<554 ? 8 : 4;}
++static inline float decode(unsigned c,bool gamma) {
++    float v=(float(c)-384.f)/510.f;
++    if(!gamma)return v;
++    float m=std::fabs(v);
++    return std::copysign(m<=0.04045f ? m/12.92f : std::pow((m+0.055f)/1.055f,2.4f),v);
++}
++static inline unsigned encode(float f,bool gamma) {
++    if(std::isnan(f))f=0.f;
++    if(gamma){
++        float m=std::fabs(f);
++        f=std::copysign(m<=0.0031308f?12.92f*m:1.055f*std::pow(m,1.f/2.4f)-0.055f,f);
++    }
++    float v=f*510.f+384.5f;
++    return v<=0.f?0u:v>=1023.f?1023u:unsigned(v);
++}
++struct Tables {
++    uint16_t linear[2][1024],xr[2][65536];
++    Tables() {
++        for(unsigned m=0;m<2;m++) {
++            for(unsigned i=0;i<1024;i++){
++                _Float16 h=(_Float16)decode(i,m!=0);
++                std::memcpy(&linear[m][i],&h,2);
++            }
++            for(unsigned i=0;i<65536;i++){
++                _Float16 h; uint16_t v=uint16_t(i);
++                std::memcpy(&h,&v,2);
++                xr[m][i]=((i & 0x7fffu)>0x7c00u)?384u:uint16_t(encode(float(h),m!=0));
++            }
++        }
++    }
++};
++static inline const Tables& tables(){static const Tables t;return t;}
++static inline unsigned aClamp(unsigned n){return n<384u?384u:n>894u?894u:n;}
++static inline void importRow(unsigned fmt,size_t w,const uint8_t *p,uint8_t *out) {
++    const auto& t=tables();
++    const auto *c=t.linear[fmt&1u];
++    for(size_t x=0;x<w;x++,p+=step(fmt),out+=8){
++        uint32_t lo,hi=0;
++        std::memcpy(&lo,p,4);
++        if(fmt<554)std::memcpy(&hi,p+4,4);
++        uint16_t h[4]={
++            c[(fmt<554?hi>>6:lo>>20)&1023u],
++            c[(fmt<554?lo>>22:lo>>10)&1023u],
++            c[(fmt<554?lo>>6:lo)&1023u],
++            t.linear[0][fmt<554?aClamp(hi>>22):894u]
++        };
++        std::memcpy(out,h,8);
++    }
++}
++static inline void exportRow(unsigned fmt,size_t w,const uint8_t *p,uint8_t *out) {
++    const auto& t=tables();
++    const auto *c=t.xr[fmt&1u];
++    for(size_t x=0;x<w;x++,p+=8,out+=step(fmt)){
++        uint16_t h[4];std::memcpy(h,p,8);
++        uint32_t r=c[h[0]],g=c[h[1]],b=c[h[2]];
++        uint32_t lo=fmt<554?((b<<6)|(g<<22)):(b|(g<<10)|(r<<20));
++        std::memcpy(out,&lo,4);
++        if(fmt<554){
++            uint32_t hi=(r<<6)|(aClamp(t.xr[0][h[3]])<<22);
++            std::memcpy(out+4,&hi,4);
++        }
++    }
++}
++static inline bool region(unsigned fmt, size_t tw, size_t th, size_t x,size_t y,
++                          size_t w,size_t h,size_t &pitch,size_t bytes){
++    if(!valid(fmt)||!w||!h||tw>16384||th>16384||x>tw||w>tw-x||y>th||h>th-y)return false;
++    const size_t row=w*step(fmt);
++    if(!pitch)pitch=row;
++    if(pitch<row || (h>1 && pitch>(SIZE_MAX-row)/(h-1)))return false;
++    return !bytes || bytes>=(h-1)*pitch+row;
++}
++} // namespace x1exr
++
+ @interface NMV2IoSurfaceShadowRoot : NSObject {
+ @public
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+@@ -2229,8 +2320,10 @@
+     uint64_t _boGeneration;       // Unique monotonic generation (canonical lock order & non-reusable)
+     NSUInteger _plane;
+     NSUInteger _slice;
+     size_t _origBpr;
++    unsigned _xrFormat;
++    size_t _xrWidth;
+     size_t _planeHeight;
+     size_t _lastRowCopyBytes;     // Verified copyable bytes on final row (<= _origBpr)
+     uint32_t _shadowBpr;          // (origBpr + 63) & ~63
+     uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
+@@ -2582,8 +2675,10 @@
+                                                    slice:(NSUInteger)slice
+                                                  origBpr:(size_t)origBpr
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
++                                                xrFormat:(unsigned)xrFormat
++                                                 xrWidth:(size_t)xrWidth
+                                                    outRc:(int32_t *)outRc;
+ - (void)_releaseShadowRoot:(NMV2IoSurfaceShadowRoot *)root;
+ - (NSArray<NMV2IoSurfaceShadowRoot *> *)_findLiveShadowRootsOverlappingRange:(const NMV2PhysRange &)range;
+ - (void)_invalidateShadowRootsOverlappingRange:(const NMV2PhysRange &)range;
+@@ -6328,8 +6423,10 @@
+                                                    slice:(NSUInteger)slice
+                                                  origBpr:(size_t)origBpr
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
++                                                xrFormat:(unsigned)xrFormat
++                                                 xrWidth:(size_t)xrWidth
+                                                    outRc:(int32_t *)outRc {
+     if (outRc) *outRc = NM_V2_OK;
+     if (!_dev || !iosurface || origBpr == 0 || planeHeight == 0 ||
+         lastRowCopyBytes == 0 || lastRowCopyBytes > origBpr ||
+@@ -6342,9 +6439,14 @@
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+         return nil;
+     }
+-    const uint64_t shadowBpr64 = ((uint64_t)origBpr + 63ULL) & ~63ULL;
++    if (xrFormat && (!x1exr::valid(xrFormat) || !xrWidth || xrWidth > 16384 ||
++                     planeHeight > 16384 || xrWidth * x1exr::step(xrFormat) > lastRowCopyBytes)) {
++        if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
++        return nil;
++    }
++    const uint64_t shadowBpr64 = ((xrFormat ? xrWidth * 8ULL : (uint64_t)origBpr) + 63ULL) & ~63ULL;
+     if (shadowBpr64 == 0ULL || shadowBpr64 > UINT32_MAX ||
+         (uint64_t)planeHeight > (UINT64_MAX - 4095ULL) / shadowBpr64) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -6387,8 +6489,9 @@
+             if (sameSurface &&
+                 r->_physRange.relOffset == physRange.relOffset &&
+                 r->_physRange.byteExtent == physRange.byteExtent &&
+                 r->_origBpr == origBpr &&
++                r->_xrWidth == xrWidth && r->_xrFormat == xrFormat &&
+                 r->_planeHeight == planeHeight &&
+                 r->_lastRowCopyBytes == lastRowCopyBytes) {
+                 matched = r;
+                 break;
+@@ -6420,8 +6523,10 @@
+         placeholder->_physRange = physRange;
+         placeholder->_plane = plane;
+         placeholder->_slice = slice;
+         placeholder->_origBpr = origBpr;
++        placeholder->_xrFormat = xrFormat;
++        placeholder->_xrWidth = xrWidth;
+         placeholder->_planeHeight = planeHeight;
+         placeholder->_lastRowCopyBytes = lastRowCopyBytes;
+         placeholder->_shadowBpr = shadowBpr;
+         placeholder->_shadowViewBytes = shadowViewBytes;
+@@ -7299,8 +7404,14 @@
+                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
+                     for (size_t y = 0; y < r->_planeHeight; ++y) {
+                         const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+                         uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
++                        if (r->_xrFormat) {
++                            x1exr::importRow(r->_xrFormat, r->_xrWidth, srcBase + y * r->_origBpr, dstRow);
++                            const size_t visible = r->_xrWidth * 8u;
++                            if (r->_shadowBpr > visible) memset(dstRow + visible, 0, r->_shadowBpr - visible);
++                            continue;
++                        }
+                         memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
+                         if ((size_t)r->_shadowBpr > rowCopy) {
+                             memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
+                         }
+@@ -7493,8 +7604,13 @@
+                 const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
+                 uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
+                 for (size_t y = 0; y < r->_planeHeight; ++y) {
+                     const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
++                    if (r->_xrFormat) {
++                        x1exr::exportRow(r->_xrFormat, r->_xrWidth, srcBase + y * (size_t)r->_shadowBpr,
++                                         dstBase + y * r->_origBpr);
++                        continue;
++                    }
+                     memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
+                 }
+                 wbCopyOk = YES;
+             }
+@@ -8510,8 +8626,9 @@
+ }
+ 
+ @interface NMV2Texture : NMV2Object <MTLTexture> {
+ @public
++    unsigned _xrFormat; // presented to clients; _desc remains the actual FP16 storage
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NmV2ResourceInfo _res;
+     NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
+@@ -12003,9 +12120,9 @@
+         nm_v2_unmap_tex_swizzle(_swizzle[2], MTLTextureSwizzleBlue),
+         nm_v2_unmap_tex_swizzle(_swizzle[3], MTLTextureSwizzleAlpha));
+ }
+ - (MTLTextureType)textureType { return _desc.textureType; }
+-- (MTLPixelFormat)pixelFormat { return _desc.pixelFormat; }
++- (MTLPixelFormat)pixelFormat { return _xrFormat ? (MTLPixelFormat)_xrFormat : _desc.pixelFormat; }
+ - (NSUInteger)width { return _desc.width; }
+ - (NSUInteger)height { return _desc.height; }
+ - (NSUInteger)depth { return _desc.depth; }
+ - (NSUInteger)mipmapLevelCount { return _desc.mipmapLevelCount; }
+@@ -12627,9 +12744,9 @@
+     const uint32_t bh = nm_v2_block_height(_nmPixelFormat);
+     const uint64_t levelRows = ((uint64_t)lh + (uint64_t)bh - 1ULL) / (uint64_t)bh;
+     return (uint64_t)pitch * levelRows;
+ }
+-- (void)replaceRegion:(MTLRegion)region
++- (void)x1eStorageReplaceRegion:(MTLRegion)region
+           mipmapLevel:(NSUInteger)level
+                 slice:(NSUInteger)slice
+             withBytes:(const void *)pixelBytes
+           bytesPerRow:(NSUInteger)bytesPerRow
+@@ -12722,8 +12839,9 @@
+         : 1;
+     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     NMV2FormatBlockInfo bi{};
+     if (!nm_v2_get_format_block_info(fmt, &bi)) return;
++    if (_xrFormat && _iosurfaceShadowRoot) bi.bytesPerBlock = x1exr::step(_xrFormat);
+     if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                      region.size.width, region.size.height, lw, lh, bi) ||
+         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
+         return;
+@@ -12861,14 +12979,36 @@
+     }
+ }
+ - (void)replaceRegion:(MTLRegion)region
+           mipmapLevel:(NSUInteger)level
++                slice:(NSUInteger)slice
++            withBytes:(const void *)pixelBytes
++          bytesPerRow:(NSUInteger)bytesPerRow
++        bytesPerImage:(NSUInteger)bytesPerImage {
++    if (!_xrFormat || _iosurfaceShadowRoot) {
++        [self x1eStorageReplaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
++        return;
++    }
++    const size_t w=region.size.width,h=region.size.height;
++    if (!pixelBytes || level || slice || region.origin.z || region.size.depth != 1 ||
++        !x1exr::region(_xrFormat,_desc.width,_desc.height,region.origin.x,region.origin.y,
++                       w,h,bytesPerRow,bytesPerImage) ||
++        _desc.storageMode == MTLStorageModePrivate) return;
++    uint8_t *stage=(uint8_t *)calloc(w*h,8);
++    if (!stage) return;
++    for (size_t y=0;y<h;++y)
++        x1exr::importRow(_xrFormat,w,((const uint8_t *)pixelBytes)+y*bytesPerRow,stage+y*w*8u);
++    [self x1eStorageReplaceRegion:region mipmapLevel:level slice:slice withBytes:stage bytesPerRow:w*8u bytesPerImage:w*h*8u];
++    free(stage);
++}
++- (void)replaceRegion:(MTLRegion)region
++          mipmapLevel:(NSUInteger)level
+             withBytes:(const void *)pixelBytes
+           bytesPerRow:(NSUInteger)bytesPerRow {
+     [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes
+             bytesPerRow:bytesPerRow bytesPerImage:0];
+ }
+-- (void)getBytes:(void *)pixelBytes
++- (void)x1eStorageGetBytes:(void *)pixelBytes
+      bytesPerRow:(NSUInteger)bytesPerRow
+    bytesPerImage:(NSUInteger)bytesPerImage
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level
+@@ -12891,8 +13031,9 @@
+         : 1;
+     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     NMV2FormatBlockInfo bi{};
+     if (!nm_v2_get_format_block_info(fmt, &bi)) return;
++    if (_xrFormat && _iosurfaceShadowRoot) bi.bytesPerBlock = x1exr::step(_xrFormat);
+     if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                      region.size.width, region.size.height, lw, lh, bi) ||
+         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
+         return;
+@@ -13013,8 +13154,30 @@
+     }
+ }
+ - (void)getBytes:(void *)pixelBytes
+      bytesPerRow:(NSUInteger)bytesPerRow
++   bytesPerImage:(NSUInteger)bytesPerImage
++      fromRegion:(MTLRegion)region
++     mipmapLevel:(NSUInteger)level
++           slice:(NSUInteger)slice {
++    if (!_xrFormat || _iosurfaceShadowRoot) {
++        [self x1eStorageGetBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region mipmapLevel:level slice:slice];
++        return;
++    }
++    const size_t w=region.size.width,h=region.size.height;
++    if (!pixelBytes || level || slice || region.origin.z || region.size.depth != 1 ||
++        !x1exr::region(_xrFormat,_desc.width,_desc.height,region.origin.x,region.origin.y,
++                       w,h,bytesPerRow,bytesPerImage) ||
++        _desc.storageMode == MTLStorageModePrivate) return;
++    uint8_t *stage=(uint8_t *)calloc(w*h,8);
++    if (!stage) return;
++    [self x1eStorageGetBytes:stage bytesPerRow:w*8u bytesPerImage:w*h*8u fromRegion:region mipmapLevel:level slice:slice];
++    for (size_t y=0;y<h;++y)
++        x1exr::exportRow(_xrFormat,w,stage+y*w*8u,((uint8_t *)pixelBytes)+y*bytesPerRow);
++    free(stage);
++}
++- (void)getBytes:(void *)pixelBytes
++     bytesPerRow:(NSUInteger)bytesPerRow
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level {
+     [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0
+         fromRegion:region mipmapLevel:level slice:0];
+@@ -13024,8 +13187,12 @@
+                                          levels:(NSRange)levelRange
+                                          slices:(NSRange)sliceRange
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
++    if (_xrFormat) {
++        if ((unsigned long)pixelFormat != _xrFormat) return nil;
++        pixelFormat = MTLPixelFormatRGBA16Float;
++    }
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+         return nil;
+@@ -13295,8 +13462,9 @@
+     view->_minLodClamp = minLod;
+     view->_mipLayout = _mipLayout;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
+     view->_nmPixelFormat = viewFmt;
++    view->_xrFormat = _xrFormat;
+     view->_layout = _layout;
+     view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
+     view->_gpuReadOnly = _gpuReadOnly;
+     view->_isImmutableGpuRo = _isImmutableGpuRo;
+@@ -24258,8 +24426,14 @@
+         return;
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    if (d && d->_xrFormat) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Packed XR buffer blit needs format conversion");
++        }
++        return;
++    }
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -24747,8 +24921,14 @@
+         }
+         return;
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
++    if (s && s->_xrFormat) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Packed XR buffer blit needs format conversion");
++        }
++        return;
++    }
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -30547,8 +30727,11 @@
+ - (BOOL)supports2DLinearTexArraySPI { return YES; }
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
++// Trial capability lives only in the opt-in validation process.
++- (BOOL)supportsExtendedXR10Formats { return x1exr::enabled() ? YES : NO; }
++- (BOOL)supportsPublicXR10Formats { return x1exr::enabled() ? YES : NO; }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+ - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+ - (BOOL)supportsDepthClipMode { return YES; }
+@@ -31278,8 +31461,18 @@
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+         return nil;
+     }
++    if (x1exr::valid(desc.pixelFormat) && x1exr::enabled()) {
++        if (desc.textureType != MTLTextureType2D || desc.arrayLength != 1 || desc.depth != 1 ||
++            desc.sampleCount != 1 || desc.mipmapLevelCount != 1 || desc.width > 16384 || desc.height > 16384)
++            return nil;
++        MTLTextureDescriptor *storage = [desc copy];
++        storage.pixelFormat = MTLPixelFormatRGBA16Float;
++        NMV2Texture *xr = (NMV2Texture *)[self newTextureWithDescriptor:storage];
++        if (xr) xr->_xrFormat = (unsigned)desc.pixelFormat;
++        return xr;
++    }
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+         return nil;
+@@ -31941,9 +32134,18 @@
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
+         return nil;
+     }
+ 
+-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
++    const unsigned xrFormat = (x1exr::valid(rawMtlFmt) && x1exr::enabled()) ? (unsigned)rawMtlFmt : 0u;
++    if (xrFormat && (plane != 0 || planeCount > 1 || planeHeight != desc.height ||
++        desc.width != IOSurfaceGetWidth(iosurface) || desc.height != IOSurfaceGetHeight(iosurface) ||
++        IOSurfaceGetBytesPerElement(iosurface) != x1exr::step(xrFormat) ||
++        surfFourCC == 0x52476841u || surfFourCC == 0x42475241u)) {
++        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr_geometry_or_layout", desc, 0, 0);
++        return nil;
++    }
++    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
++        nm_v2_map_mtl_pixel_format(xrFormat ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
+     const uint32_t surfId = IOSurfaceGetID(iosurface);
+     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
+     const NMV2PhysRange p0PhysRange =
+         nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)planeAddr, planeRelToSurf, planeBytes);
+@@ -31981,9 +32183,9 @@
+         plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
+     }
+ 
+-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    const BOOL p0NeedsShadow = xrFormat || nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+     const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+     // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
+@@ -32004,9 +32206,9 @@
+     size_t p0LastRowBytes = bpr;
+     {
+         const uint32_t p0Bpp = bindBiPlanarYCbCr
+             ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+-            : nm_v2_bytes_per_pixel(fmt);
++            : (xrFormat ? x1exr::step(xrFormat) : nm_v2_bytes_per_pixel(fmt));
+         if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
+                                                  p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
+             if (p0NeedsShadow || p1NeedsShadow) {
+                 st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -32354,8 +32556,9 @@
+                                                  slice:0
+                                                origBpr:bpr
+                                            planeHeight:planeHeight
+                                       lastRowCopyBytes:p0LastRowBytes
++                                              xrFormat:xrFormat xrWidth:(xrFormat ? desc.width : 0)
+                                                  outRc:&srRc];
+         if (!p0ShadowRoot) {
+             cleanupPartial();
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p0_root_err", desc, fmt, srRc, st->_dev);
+@@ -32406,8 +32609,9 @@
+                                                      slice:0
+                                                    origBpr:plane1Bpr
+                                                planeHeight:plane1Height
+                                           lastRowCopyBytes:p1LastRowBytes
++                                              xrFormat:0 xrWidth:0
+                                                      outRc:&sr1Rc];
+             if (!p1ShadowRoot) {
+                 cleanupPartial();
+                 nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p1_root_err", desc, fmt, sr1Rc, st->_dev);
+@@ -32457,8 +32661,12 @@
+     tex->_iosurfacePlane = plane;
+     tex->_bytesPerRow = activeGpuBpr;
+     tex->_plane1BytesPerRow = activePlane1GpuBpr;
+     tex->_bytesPerImage = activeViewBytes;
++    if (xrFormat) {
++        tex->_xrFormat = xrFormat;
++        tex->_desc.pixelFormat = MTLPixelFormatRGBA16Float;
++    }
+     tex->_bufferOffset = activeBufOffset;
+     tex->_nmPixelFormat = fmt;
+     tex->_gpuReadOnly = activeGpuRo;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+@@ -32603,8 +32811,9 @@
+                                                             slice:slice
+                                                           origBpr:bpr
+                                                       planeHeight:planeHeight
+                                                  lastRowCopyBytes:sliceLastRowBytes
++                                              xrFormat:0 xrWidth:0
+                                                             outRc:&srRc];
+     if (!sr) return nil;
+     NmV2ResourceInfo activeInfo{};
+     if (nm_v2_resource_create_view(st->_dev, sr->_res.token_id, sr->_res.token_generation,
+@@ -35400,9 +35609,11 @@
+     uint32_t mrtCount = 0u;
+     for (NSUInteger i = 0; i < 8; ++i) {
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        const uint16_t mapped = nm_v2_map_mtl_pixel_format(
++            (x1exr::valid(ca.pixelFormat) && x1exr::enabled()) ?
++            (uint64_t)MTLPixelFormatRGBA16Float : (uint64_t)ca.pixelFormat);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,
+                             vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
