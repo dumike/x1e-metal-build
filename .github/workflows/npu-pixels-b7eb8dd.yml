@@ -1,0 +1,79 @@
+name: Upstream NPU host tools and Metal probes at b7eb8dd
+on:
+  workflow_dispatch:
+  push:
+    branches: [build/npu-pixels-b7eb8dd]
+    paths: [.github/workflows/npu-pixels-b7eb8dd.yml]
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: xcode-27
+    timeout-minutes: 16
+    env:
+      BOARD: b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6
+      COPYFILE_DISABLE: '1'
+    steps:
+      - name: Check the pinned public board tree on Apple Silicon
+        run: |
+          set -euo pipefail
+          test "$(arch)" = arm64
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version | grep '^27'
+          git init -q board
+          git -C board fetch -q --depth=1 https://github.com/sqlsec/Snapdragon-Hackintosh.git "$BOARD"
+          git -C board checkout -q --detach FETCH_HEAD
+          test "$(git -C board rev-parse HEAD)" = "$BOARD"
+          cd board
+          echo '752e9d756dcbfd83e0fef47eec4f1d6e2b53940299e99c6710c5a7577e20595b  tools/cdsp-npu/build.sh' | shasum -a 256 -c -
+          echo '51f7ab03cb215977344e362573dd49b35e8e439084aa6157c2eabf5cdac6a80c  tools/stage4-native-metal/probes/pixel_regression.m' | shasum -a 256 -c -
+          echo '1a86551423178086a90a0ddac07f67e67d9fc0415506a34e6adcf0b7960f5e9b  tools/stage4-native-metal/probes/layer_formats.m' | shasum -a 256 -c -
+      - name: Build native host components with the published script
+        run: |
+          set -euo pipefail
+          cd board
+          bash tools/cdsp-npu/build.sh
+          git diff --exit-code -- tools
+          cp LICENSE NOTICE build/cdsp-npu/
+          cd build/cdsp-npu
+          for f in libcdsprpc.dylib x1e-aned x1e-npud; do
+            lipo -verify_arch arm64 "$f"
+            codesign --verify --strict "$f"
+            otool -L "$f"
+          done
+          shasum -a 256 libcdsprpc.dylib x1e-aned x1e-npud > SHA256SUMS
+          cat SHA256SUMS
+          tar -czf ../../../host.tgz LICENSE NOTICE SHA256SUMS libcdsprpc.dylib x1e-aned x1e-npud
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npu-host-b7eb8dd
+          path: host.tgz
+          retention-days: 3
+          if-no-files-found: error
+      - name: Build the unmodified probes and check for a reference GPU
+        if: always()
+        run: |
+          set -euo pipefail
+          p=board/tools/stage4-native-metal/probes
+          clang -arch arm64 -fobjc-arc -framework AppKit -framework Metal -framework QuartzCore "$p/layer_formats.m" -o layer_formats
+          clang -arch arm64 -O2 -fobjc-arc -framework AppKit -framework Metal -framework CoreImage -framework IOSurface -framework QuartzCore -framework CoreGraphics -framework Foundation "$p/pixel_regression.m" -o pixel_regression
+          for f in layer_formats pixel_regression; do codesign --verify --strict "$f"; done
+          shasum -a 256 layer_formats pixel_regression > SHA256SUMS
+          cat SHA256SUMS
+          tar -czf probes.tgz SHA256SUMS layer_formats pixel_regression -C board LICENSE NOTICE
+          mkdir reference
+          if ./pixel_regression "$PWD/reference"; then
+            ( cd reference && shasum -a 256 *.rgba8 > ../reference-hashes.txt )
+            wc -l reference-hashes.txt
+          else
+            echo 'GPU reference unavailable on this runner'
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: metal-probes-b7eb8dd
+          path: |
+            probes.tgz
+            reference-hashes.txt
+          retention-days: 3
+          if-no-files-found: error
