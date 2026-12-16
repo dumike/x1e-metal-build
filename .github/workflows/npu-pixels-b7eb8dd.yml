@@ -48,7 +48,7 @@ jobs:
         with:
           name: npu-host-b7eb8dd
           path: host.tgz
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
       - name: Build the unmodified probes and check for a reference GPU
         if: always()
@@ -65,6 +65,11 @@ jobs:
           if ./pixel_regression "$PWD/reference"; then
             ( cd reference && shasum -a 256 *.rgba8 > ../reference-hashes.txt )
             wc -l reference-hashes.txt
+            test "$(wc -l <reference-hashes.txt | tr -d ' ')" = 21
+            sw_vers -productVersion
+            sw_vers -buildVersion
+            (cd reference && tar -czf ../rendered-tests.tgz *.rgba8)
+            shasum -a 256 rendered-tests.tgz
           else
             echo 'GPU reference unavailable on this runner'
           fi
@@ -75,5 +80,22 @@ jobs:
           path: |
             probes.tgz
             reference-hashes.txt
+            rendered-tests.tgz
+          retention-days: 1
+          if-no-files-found: error
+      - name: Build the published standalone CDSP test without running it
+        run: |
+          set -euo pipefail
+          clang -arch arm64 -O2 board/tools/cdsp-npu/x1e_npu_bench.c board/build/cdsp-npu/libcdsprpc.dylib -o x1e_npu_bench
+          codesign --verify --strict x1e_npu_bench
+          lipo -verify_arch arm64 x1e_npu_bench
+          otool -L x1e_npu_bench
+          shasum -a 256 x1e_npu_bench > bench-SHA256SUMS
+          tar -czf npu-bench.tgz bench-SHA256SUMS x1e_npu_bench -C board LICENSE NOTICE
+          shasum -a 256 npu-bench.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npu-bench-b7eb8dd
+          path: npu-bench.tgz
           retention-days: 3
           if-no-files-found: error
