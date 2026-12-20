@@ -1,0 +1,153 @@
+name: NativeMetal f3b09b6 Photos XR, XR10 and tiled levels
+on:
+  workflow_dispatch:
+  push:
+    branches: [build/metal-f3b09b6-photos-xr10]
+    paths: [.github/workflows/metal-f3b09b6-photos-xr10.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      BOARD: f3b09b6423285ada8f43e8861f366564e156e82c
+      NATIVE_REV: f884d7ea60213e366d6b3da4d3427ac151b41ad2
+      MESA_REV: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      WORK_DIR: x1e-native-metal
+      X1E_PHOTOS_XR: '1'
+      X1E_PHOTOS_XR_TRACE: '0'
+      FORCE: ''
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      CARGO_BUILD_JOBS: '3'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch the published board sources
+        run: |
+          set -euo pipefail
+          test "$(arch)" = arm64
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version | grep '^27'
+          df -h .
+          git init -q board
+          git -C board fetch -q --depth=1 https://github.com/sqlsec/Snapdragon-Hackintosh.git "$BOARD"
+          git -C board checkout -q --detach FETCH_HEAD
+          test "$(git -C board rev-parse HEAD)" = "$BOARD"
+          cd board/tools/stage4-native-metal
+          echo '538cf86951b0dee0aa6e2bf29d98c695262fab2005eb8a30b859040401679fda  prepare-sources-on-mac.sh' | shasum -a 256 -c -
+          echo '0ff64930aaa72feb8f61f606ec4e96163ce7074ac5b000d0f0ccf7d862d77e24  build-bundle-on-mac.sh' | shasum -a 256 -c -
+          echo '724b304d20c981151623b160e810d791aa5cf026387cda78d1866dbdebe438a0  prepare-air-sources.py' | shasum -a 256 -c -
+          echo '4583d127512ac20449d16a735942fcfde823daf73001764cc9f8d4fe05f4e51b  prepare-frontend.py' | shasum -a 256 -c -
+      - name: Run upstream regression tests
+        run: |
+          set -euo pipefail
+          cd board/tools
+          (cd macos && TMPDIR="$(pwd -P)" python3 -m unittest test_compact_menubar test_dynamic_island)
+          bash stage4-native-metal/photos/test.sh
+          cd stage1-kc/native-input
+          for san in address,undefined thread; do
+            xcrun clang++ -std=c++17 -O1 -g -pthread -fsanitize="$san" -fno-sanitize-recover=all test_hid_lock_order.cpp -o "$RUNNER_TEMP/hid-check"
+            "$RUNNER_TEMP/hid-check"
+          done
+      - name: Prepare the compiler tools
+        run: |
+          set -euo pipefail
+          for formula in bison llvm@22; do
+            if ! brew list --versions "$formula" >/dev/null; then brew install "$formula"; fi
+          done
+          test -x /opt/homebrew/opt/llvm@22/bin/llvm-objcopy
+          /opt/homebrew/opt/llvm@22/bin/llvm-objcopy --version
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustc +nightly -Vv
+          w="$HOME/$WORK_DIR"
+          mkdir -p "$w/patches"
+          /opt/homebrew/bin/python3 -m venv "$w/venv"
+          "$w/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
+          "$w/venv/bin/pip" freeze
+          df -h .
+      - name: Prepare NativeMetal and Mesa at the pinned revisions
+        run: |
+          set -euo pipefail
+          t="$PWD/board/tools/stage4-native-metal"
+          w="$HOME/$WORK_DIR"
+          cp "$t"/patches/{NativeMetal-x1e-v59.patch,mesa-85fda3b-x1e-ir3.patch} "$w/patches/"
+          cp "$t"/{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp} "$w/"
+          # The upstream bookends use scp/ssh. The runner is the Mac, so execute both Mac bodies locally.
+          for s in prepare-sources-on-mac build-bundle-on-mac; do
+            awk '/^REMOTE_EOF$/ {exit} enabled {print} /<<.*REMOTE_EOF/ {enabled=1}' "$t/$s.sh" > "$w/$s.sh"
+            test -s "$w/$s.sh"
+            bash -n "$w/$s.sh"
+          done
+          cd "$w"
+          fetch_ref() {
+            git init -q "$1"
+            for attempt in 1 2 3; do
+              if git -C "$1" -c http.version=HTTP/1.1 fetch --quiet --depth=1 "$2" "$3"; then break; fi
+              sleep 3
+            done
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+            git -C "$1" apply --whitespace=nowarn "$w/patches/$4"
+          }
+          fetch_ref src https://github.com/UniXNU/NativeMetal.git "$NATIVE_REV" NativeMetal-x1e-v59.patch
+          cp "$GITHUB_WORKSPACE/patches/tiled-levels.patch" patches/
+          echo '2e608e36f07cb514e900a4b0764c2e7ac7ba487110ddd8f2762b97d26f664185  patches/tiled-levels.patch' | shasum -a 256 -c -
+          git -C src apply --whitespace=error "$w/patches/tiled-levels.patch"
+          cp -R "$t/photos" "$w/photos"
+          cp "$GITHUB_WORKSPACE/patches/xr10.patch" patches/
+          echo 'e7742314bd3a879059417b11dfceded47457a14cf09a063158de9c8ea4204d79  patches/xr10.patch' | shasum -a 256 -c -
+          git -C src apply --whitespace=error "$w/patches/xr10.patch"
+          sed -n '/^\/\/ XR10 transfer functions\./,/^} \/\/ namespace x1exr/p' src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > xr.hpp
+          xcrun clang++ -std=c++17 -O2 -UNDEBUG -I"$w" "$GITHUB_WORKSPACE/tests/xr10.cpp" -o check-xr10
+          ./check-xr10
+          python3 prepare-frontend.py src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm legacy.mm
+          git -C src apply --reverse "$w/patches/xr10.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build-bundle-on-mac.sh')
+          target='  (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")'
+          text=p.read_text()
+          assert text.count(target)==1
+          combine='  python3 "$GITHUB_WORKSPACE/tests/combine-photos.py" "$WORK/legacy.mm" "$OBJ/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"'
+          p.write_text(text.replace(target, target+'\n'+combine))
+          PY
+          bash -n build-bundle-on-mac.sh
+          fetch_ref mesa https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_REV" mesa-85fda3b-x1e-ir3.patch
+          shasum -a 256 patches/*.patch
+          bash prepare-sources-on-mac.sh
+      - name: Compile, sign and validate the arm64e bundle
+        run: |
+          set -euo pipefail
+          w="$HOME/$WORK_DIR"
+          bash "$w/build-bundle-on-mac.sh"
+          b="$w/build-bundle/NativeAdrenoMetalV2.bundle"
+          f="$b/Contents/MacOS/NativeAdrenoMetalV2"
+          echo 'e0f140843532f72e613661023f8aeb2d79e34ca94fbd8e4f479acbd5c6959bdd  '"$w/build-bundle/obj/NativeAdrenoMetalV2.mm" | shasum -a 256 -c -
+          codesign --verify --strict "$b"
+          xcrun lipo -archs "$f" | grep -w arm64e
+          otool -L "$f" | sed '1d' > "$RUNNER_TEMP/linked-libraries"
+          grep -q '/Metal.framework/' "$RUNNER_TEMP/linked-libraries"
+          if grep -Ei 'Vulkan|libLLVM|Turnip|/opt/homebrew|/Users/' "$RUNNER_TEMP/linked-libraries"; then exit 1; fi
+          mkdir -p "$w/build-bundle/notices"
+          n="$w/build-bundle/notices"
+          cp board/{LICENSE,NOTICE} "$n/"
+          cp tests/combine-photos.py "$n/"
+          cp "$w/patches/tiled-levels.patch" "$w/patches/xr10.patch" "$n/"
+          cp "$w/src/Cargo.toml" "$n/NativeMetal.toml"
+          cp -R "$w/mesa/licenses" "$n/mesa-licenses"
+          test ! -f "$w/mesa/docs/license.rst" || cp "$w/mesa/docs/license.rst" "$n/mesa-license.rst"
+          printf 'sqlsec/Snapdragon-Hackintosh %s\nUniXNU/NativeMetal %s (MIT)\nMesa %s\n' "$BOARD" "$NATIVE_REV" "$MESA_REV" > "$n/SOURCES"
+          (cd "$w" && git -C src grep -I -h -i 'copyright (c)' -- cpp objc rust schema | cut -c1-240 | sort -u) > "$n/NativeMetal-copyright.txt" || true
+          tar -czf Adreno-v59.tar.gz -C "$w/build-bundle" NativeAdrenoMetalV2.bundle notices
+          shasum -a 256 "$f" Adreno-v59.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: metal-f3b09b6-photos-xr10
+          path: Adreno-v59.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
